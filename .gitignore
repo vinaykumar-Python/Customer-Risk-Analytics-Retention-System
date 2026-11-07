@@ -1,7 +1,25 @@
-.venv/
-__pycache__/
-*.pyc
+# Environment and secrets
 .env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Testing and cache
 .pytest_cache/
+.mypy_cache/
+
+# Logs
+*.log
+
+# IDE
 .vscode/
 .idea/
+
+# Operating system
+.DS_Store
+Thumbs.db

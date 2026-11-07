@@ -10,6 +10,8 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.impute import SimpleImputer
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate
 from xgboost import XGBClassifier
@@ -37,8 +39,8 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
     df.columns = [str(c).strip() for c in df.columns]
     if TARGET not in df:
         raise ValueError('Dataset must contain a Churn column.')
-    target = df[TARGET].astype(str).str.strip().map({
-        'Yes': 1, 'No': 0, '1': 1, '0': 0, 'True': 1, 'False': 0,
+    target = df[TARGET].astype(str).str.strip().str.lower().map({
+        'yes': 1, 'no': 0, '1': 1, '0': 0, 'true': 1, 'false': 0,
     })
     df[TARGET] = pd.to_numeric(target, errors='coerce')
     df = df.dropna(subset=[TARGET]).drop_duplicates().reset_index(drop=True)
@@ -51,6 +53,61 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
     for col in df.select_dtypes(include='object').columns:
         df[col] = df[col].replace({'': np.nan, 'nan': np.nan, 'None': np.nan})
     return df
+
+
+def validate_dataset(df: pd.DataFrame) -> dict:
+    """Return explicit data-quality diagnostics without manufacturing missing values."""
+    columns = {str(column).strip() for column in df.columns}
+    issues = []
+    if TARGET not in columns:
+        issues.append(f'Missing required target column: {TARGET}.')
+    if ID_COL not in columns:
+        issues.append(f'Missing required customer identifier column: {ID_COL}.')
+    if issues:
+        return {'valid': False, 'rows': int(len(df)), 'issues': issues, 'warnings': []}
+
+    frame = df.copy()
+    frame.columns = [str(column).strip() for column in frame.columns]
+    target_values = frame[TARGET].astype(str).str.strip().str.lower()
+    allowed_targets = {'yes', 'no', '1', '0', 'true', 'false'}
+    invalid_targets = int((~target_values.isin(allowed_targets)).sum())
+    missing_ids = int(frame[ID_COL].isna().sum() + frame[ID_COL].astype(str).str.strip().eq('').sum())
+    duplicate_ids = int(frame[ID_COL].astype(str).str.strip().duplicated().sum())
+    warnings = []
+    if invalid_targets:
+        warnings.append(f'{invalid_targets} row(s) have missing or unrecognized churn labels and will be excluded.')
+    if missing_ids:
+        issues.append(f'{missing_ids} row(s) have a missing customer identifier.')
+    if duplicate_ids:
+        warnings.append(f'{duplicate_ids} repeated customer identifier(s) were found.')
+    for column in ('Tenure', 'MonthlyCharges', 'TotalCharges', 'SeniorCitizen'):
+        if column in frame:
+            numeric = pd.to_numeric(frame[column], errors='coerce')
+            invalid = int((frame[column].notna() & numeric.isna()).sum())
+            negative = int((numeric < 0).sum())
+            if invalid:
+                warnings.append(f'{invalid} value(s) in {column} are not numeric and will be imputed.')
+            if negative:
+                issues.append(f'{negative} negative value(s) found in {column}.')
+    if 'SeniorCitizen' in frame:
+        senior = pd.to_numeric(frame['SeniorCitizen'], errors='coerce')
+        invalid_senior = int((senior.notna() & ~senior.isin([0, 1])).sum())
+        if invalid_senior:
+            issues.append(f'{invalid_senior} SeniorCitizen value(s) are outside the allowed 0/1 range.')
+    valid_target = target_values[target_values.isin(allowed_targets)].map({
+        'yes': 1, 'true': 1, '1': 1, 'no': 0, 'false': 0, '0': 0,
+    })
+    if valid_target.nunique() < 2:
+        issues.append('The churn target must contain both churn and non-churn examples.')
+    return {
+        'valid': not issues,
+        'rows': int(len(frame)),
+        'issues': issues,
+        'warnings': warnings,
+        'invalid_target_rows': invalid_targets,
+        'duplicate_customer_ids': duplicate_ids,
+        'missing_customer_ids': missing_ids,
+    }
 
 
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -173,8 +230,58 @@ def evaluate_predictions(y_true, probabilities, threshold):
     }
 
 
+def risk_ranking_metrics(y_true, probabilities, fraction=0.10):
+    labels = np.asarray(y_true, dtype=int)
+    scores = np.asarray(probabilities, dtype=float)
+    if len(labels) == 0 or len(labels) != len(scores):
+        raise ValueError('Risk ranking requires matching, non-empty labels and scores.')
+    count = max(1, int(math.ceil(len(labels) * fraction)))
+    order = np.argsort(scores)[::-1]
+    population_rate = float(labels.mean())
+    top_rate = float(labels[order[:count]].mean())
+    return {
+        'top_fraction': float(fraction),
+        'top_customers': int(count),
+        'population_churn_rate': round(population_rate, 4),
+        'top_group_churn_rate': round(top_rate, 4),
+        'lift': round(top_rate / population_rate, 4) if population_rate else 0.0,
+    }
+
+
+def benchmark_baselines(X_tune, y_tune, X_val, y_val, X_train, y_train, X_test, y_test):
+    estimators = {
+        'Logistic Regression': LogisticRegression(
+            class_weight='balanced',
+            max_iter=1000,
+            random_state=RANDOM_STATE,
+        ),
+        'Majority Class': DummyClassifier(strategy='most_frequent'),
+    }
+    results = {}
+    for name, estimator in estimators.items():
+        threshold_pipe = make_pipeline(X_tune, estimator)
+        threshold_pipe.fit(X_tune, y_tune)
+        if isinstance(estimator, DummyClassifier):
+            threshold = 0.50
+        else:
+            threshold = choose_threshold(
+                y_val, threshold_pipe.predict_proba(X_val)[:, 1]
+            )['threshold']
+
+        benchmark_pipe = make_pipeline(X_train, clone(estimator))
+        benchmark_pipe.fit(X_train, y_train)
+        test_prob = benchmark_pipe.predict_proba(X_test)[:, 1]
+        results[name] = evaluate_predictions(y_test, test_prob, threshold)
+        results[name]['Threshold'] = threshold
+    return results
+
+
 def train_models():
-    df = clean_data(pd.read_csv(DATA_PATH))
+    raw_df = pd.read_csv(DATA_PATH)
+    data_quality = validate_dataset(raw_df)
+    if not data_quality['valid']:
+        raise ValueError('Dataset validation failed: ' + ' '.join(data_quality['issues']))
+    df = clean_data(raw_df)
     X = prepare_features(df)
     y = df[TARGET]
 
@@ -223,6 +330,14 @@ def train_models():
     test_prob = benchmark_pipe.predict_proba(X_test)[:, 1]
     test_metrics = evaluate_predictions(y_test, test_prob, threshold_info['threshold'])
     test_metrics['Threshold'] = threshold_info['threshold']
+    test_metrics['RiskRanking'] = risk_ranking_metrics(y_test, test_prob)
+    benchmark_results = {'XGBoost': test_metrics}
+    benchmark_results.update(
+        benchmark_baselines(
+            X_tune, y_tune, X_val, y_val,
+            X_train, y_train, X_test, y_test,
+        )
+    )
 
     # Produce a clean 5-fold CV summary on the complete training partition using the selected parameters.
     final_cv_pipe = make_pipeline(X_train, XGBClassifier(**{**model_zoo(X_train, y_train).get_params(), **selected_params}))
@@ -245,7 +360,9 @@ def train_models():
     joblib.dump(production_model, MODEL_PATH)
     FEATURES_PATH.write_text(json.dumps(X.columns.tolist(), indent=2), encoding='utf-8')
 
-    generated = datetime.now(timezone.utc).isoformat()
+    generated_at = datetime.now(timezone.utc)
+    generated = generated_at.isoformat()
+    model_version = '4.0-XGBoost-' + generated_at.strftime('%Y%m%dT%H%M%SZ')
     metrics = {
         'best_model': 'XGBoost',
         'selection_metric': '5-fold stratified PR-AUC mean',
@@ -256,30 +373,41 @@ def train_models():
         'tuning_results': tuning_results,
         'selected_params': selected_params,
         'results': {'XGBoost': test_metrics},
+        'benchmark_results': benchmark_results,
         'training_rows': int(len(X_train)),
         'test_rows': int(len(X_test)),
         'dataset_rows': int(len(df)),
         'positive_rate': round(float(y.mean()), 4),
+        'data_quality': data_quality,
+        'score_distribution_reference': np.histogram(
+            test_prob, bins=np.linspace(0, 1, 11)
+        )[0].astype(int).tolist(),
         'generated_at_utc': generated,
         'feature_engineering': ['AvgMonthlySpend','ChargesPerTenureMonth','IsNewCustomer','IsLongTenure','EstimatedCustomerValue','ActiveServiceCount','IsMonthToMonth'],
-        'model_version': '3.0-XGBoost',
+        'model_version': model_version,
     }
     METRICS_PATH.write_text(json.dumps(metrics, indent=2), encoding='utf-8')
 
     model_card = {
-        'project': 'ChurnGuard AI', 'dataset': 'data/customer_churn.csv', 'target': TARGET,
+        'project': 'Customer Risk Analytics & Retention Management System (ChurnGuard AI)',
+        'dataset': 'data/customer_churn.csv', 'target': TARGET,
         'selected_model': 'XGBoost', 'selection_metric': metrics['selection_metric'],
         'prediction_threshold': threshold_info['threshold'], 'threshold_selection': metrics['threshold_selection'],
         'training_rows': int(len(X_train)), 'test_rows': int(len(X_test)),
         'feature_engineering': metrics['feature_engineering'], 'model_version': metrics['model_version'],
+        'data_quality': data_quality,
+        'held_out_risk_ranking': test_metrics['RiskRanking'],
         'generated_at_utc': generated,
         'notes': [
             'XGBoost is the sole production model.',
+            'Logistic Regression and majority-class baselines use the same held-out test partition.',
+            'Baseline thresholds are selected on validation data and test metrics are calculated once.',
             'Six controlled XGBoost configurations are evaluated with stratified 5-fold cross-validation using PR-AUC.',
             'The final test partition is kept completely outside model and threshold selection.',
             'The prediction threshold is tuned on a validation split for F1, with recall and precision tie-breakers.',
             'The final production pipeline is refit on all labeled data after the benchmark is recorded.',
             'XGBoost uses scale_pos_weight derived from the training class distribution.',
+            'EstimatedCustomerValue is a model feature proxy derived from monthly charges and tenure, not accounting lifetime value.',
             'Metrics describe the supplied evaluation data and do not guarantee future customer outcomes.',
         ],
     }

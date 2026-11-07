@@ -6,6 +6,7 @@ import os
 import io
 from functools import wraps
 
+import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for, abort, send_file
@@ -31,11 +32,15 @@ except Exception as exc:
 
 def create_app() -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
+    secret_key = os.getenv("APP_SECRET_KEY", "").strip()
+    if len(secret_key) < 32:
+        raise RuntimeError("Set APP_SECRET_KEY to a random value of at least 32 characters in .env.")
     app.config.update(
-        SECRET_KEY=os.getenv("APP_SECRET_KEY", "change-this-secret-in-production"),
+        SECRET_KEY=secret_key,
+        MAX_CONTENT_LENGTH=16 * 1024 * 1024,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=False,
+        SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() in {"1", "true", "yes"},
         JSON_SORT_KEYS=False,
     )
 
@@ -43,6 +48,8 @@ def create_app() -> Flask:
     # must not prevent the UI from opening; the status banner explains the issue.
     try:
         db.ensure_database()
+        if METRICS.get("model_version"):
+            db.register_model_version(METRICS["model_version"], METRICS)
         app.config["DB_STARTUP_ERROR"] = None
     except Exception as exc:
         app.config["DB_STARTUP_ERROR"] = str(exc)
@@ -116,10 +123,12 @@ def parse_customer(source):
                 if not math.isfinite(value):
                     raise ValueError
                 if field["name"] in ("Tenure", "SeniorCitizen"):
+                    if not value.is_integer():
+                        raise ValueError
                     value = int(value)
                 customer[field["name"]] = value
             except Exception:
-                errors.append(f"{field['name']} must be a valid number.")
+                errors.append(f"{field['name']} must be a valid whole number." if field["name"] in ("Tenure", "SeniorCitizen") else f"{field['name']} must be a valid number.")
         else:
             value = str(raw).strip()
             if value not in field["options"]:
@@ -157,6 +166,42 @@ def api_login_required(view):
             return jsonify({"error": "Authentication required."}), 401
         return view(*args, **kwargs)
     return wrapped
+
+
+def parse_api_limit(raw_value: str | None, default: int = 50) -> int:
+    if raw_value is None:
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError:
+        raise ValueError("limit must be an integer.") from None
+    return min(max(value, 1), 100)
+
+
+def validate_retention_action(customer_id, action, notes="", status="Planned"):
+    values = {
+        "customer_id": customer_id,
+        "action": action,
+        "notes": notes,
+        "status": status,
+    }
+    errors = []
+    for name, value in values.items():
+        if not isinstance(value, str):
+            errors.append(f"{name} must be a string.")
+            continue
+        values[name] = value.strip()
+
+    limits = {"customer_id": 100, "action": 255, "status": 30}
+    for name, limit in limits.items():
+        value = values[name]
+        if not value:
+            errors.append(f"{name} is required.")
+        elif len(value) > limit:
+            errors.append(f"{name} must be {limit} characters or fewer.")
+    if len(values["notes"].encode("utf-8")) > 65535:
+        errors.append("notes must be 65,535 bytes or fewer.")
+    return values, errors
 
 
 def base_context(**kwargs):
@@ -219,7 +264,10 @@ def predict_and_store(customer_id: str, values: dict) -> dict:
     actions = recommendation(values, probability)
     rec = " ".join(actions)
     db.save_customer(customer_db_payload(customer_id, values))
-    prediction_id = db.save_prediction(customer_id, probability, risk, rec)
+    prediction_id = db.save_prediction(
+        customer_id, probability, risk, rec,
+        METRICS.get("model_version", "unknown"),
+    )
     return {
         "prediction_id": prediction_id,
         "customer_id": customer_id,
@@ -236,7 +284,9 @@ def analytics_payload():
     empty = {
         "dataset_total": 0, "churned": 0, "retained": 0, "churned_percent": 0,
         "churn": [], "prediction_risk": [], "contract": [], "tenure": [],
-        "charges": [], "services": []
+        "charges": [], "services": [], "segments": [], "monthly_revenue": 0,
+        "estimated_12m_value": 0, "high_value_customers": 0,
+        "high_value_monthly_charge_cutoff": 0, "high_value_rows": [],
     }
     if DF.empty:
         return empty
@@ -307,7 +357,7 @@ def analytics_payload():
 
     services = []
     service_cols = [c for c in [
-        "PhoneService", "MultipleLines", "OnlineSecurity", "OnlineBackup",
+        "PhoneService", "OnlineSecurity", "OnlineBackup",
         "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies"
     ] if c in frame]
     if service_cols and "Churn" in frame:
@@ -321,6 +371,37 @@ def analytics_payload():
                     "customers": int(len(group)),
                 })
 
+    tenure_values = pd.to_numeric(frame.get("Tenure"), errors="coerce")
+    tenure_group = pd.cut(
+        tenure_values, bins=[-1, 12, 36, float("inf")],
+        labels=["New (0–12 months)", "Growing (13–36 months)", "Established (37+ months)"],
+    )
+    segments = []
+    for label, group in frame.assign(_y=outcome, _segment=tenure_group).groupby("_segment", observed=True):
+        charges_value = pd.to_numeric(group.get("MonthlyCharges"), errors="coerce")
+        total_value = pd.to_numeric(group.get("TotalCharges"), errors="coerce")
+        segments.append({
+            "label": str(label),
+            "customers": int(len(group)),
+            "churn_rate": round(float(group["_y"].mean() * 100), 2),
+            "monthly_revenue": round(float(charges_value.fillna(0).sum()), 2),
+            "estimated_12m_value": round(float((total_value.fillna(0) + charges_value.fillna(0) * 12).sum()), 2),
+        })
+
+    monthly_revenue = pd.to_numeric(frame.get("MonthlyCharges"), errors="coerce")
+    high_value_cutoff = float(monthly_revenue.quantile(0.75))
+    high_value_count = int((monthly_revenue >= high_value_cutoff).sum())
+    high_value_rows = []
+    if "CustomerID" in frame:
+        high_value_frame = frame.assign(_monthly_revenue=monthly_revenue).nlargest(
+            10, "_monthly_revenue"
+        )
+        high_value_rows = [{
+            "customer_id": str(row["CustomerID"]),
+            "monthly_charges": round(float(row["_monthly_revenue"]), 2),
+            "tenure": int(row["Tenure"]) if pd.notna(row.get("Tenure")) else None,
+            "contract": str(row.get("ContractType", "")),
+        } for _, row in high_value_frame.iterrows()]
     return {
         "dataset_total": total,
         "churned": churned,
@@ -332,7 +413,206 @@ def analytics_payload():
         "tenure": tenure,
         "charges": charges,
         "services": services,
+        "segments": segments,
+        "monthly_revenue": round(float(monthly_revenue.fillna(0).sum()), 2),
+        "estimated_12m_value": round(float((
+            pd.to_numeric(frame.get("TotalCharges"), errors="coerce").fillna(0)
+            + monthly_revenue.fillna(0) * 12
+        ).sum()), 2),
+        "high_value_customers": high_value_count,
+        "high_value_monthly_charge_cutoff": round(high_value_cutoff, 2),
+        "high_value_rows": high_value_rows,
     }
+
+
+def parse_snapshot_csv(upload):
+    if upload is None or not upload.filename:
+        raise ValueError("Choose a dated customer snapshot CSV to import.")
+    if not upload.filename.lower().endswith(".csv"):
+        raise ValueError("Snapshot upload must be a CSV file.")
+    try:
+        frame = pd.read_csv(upload, dtype={"CustomerID": "string"})
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Could not read snapshot CSV: {exc}") from exc
+    frame.columns = [str(column).strip() for column in frame.columns]
+    required = {"CustomerID", "SnapshotMonth"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError("Missing required columns: " + ", ".join(sorted(missing)))
+    if frame.empty:
+        raise ValueError("Snapshot CSV contains no rows.")
+    if len(frame) > 100000:
+        raise ValueError("Snapshot CSV exceeds the 100,000 row import limit.")
+
+    allowed = {"CustomerID", "SnapshotMonth", "MonthlyCharges", "Churn", "ContractType", "Tenure"}
+    unexpected = set(frame.columns) - allowed
+    if unexpected:
+        raise ValueError("Unsupported snapshot columns: " + ", ".join(sorted(unexpected)))
+    frame["CustomerID"] = frame["CustomerID"].fillna("").astype(str).str.strip()
+    if frame["CustomerID"].eq("").any():
+        raise ValueError("Every snapshot row must include a CustomerID.")
+    if frame["CustomerID"].str.len().gt(100).any():
+        raise ValueError("CustomerID values must be 100 characters or fewer.")
+
+    months = pd.to_datetime(frame["SnapshotMonth"], errors="coerce")
+    if months.isna().any():
+        raise ValueError("SnapshotMonth values must be valid dates or YYYY-MM months.")
+    frame["SnapshotMonth"] = months.dt.strftime("%Y-%m-01")
+    if frame.duplicated(["CustomerID", "SnapshotMonth"]).any():
+        raise ValueError("A customer may appear only once per snapshot month in an upload.")
+
+    if "MonthlyCharges" in frame:
+        charges = pd.to_numeric(frame["MonthlyCharges"], errors="coerce")
+        invalid = frame["MonthlyCharges"].notna() & charges.isna()
+        if invalid.any() or not np.isfinite(charges.dropna()).all() or (charges.dropna() < 0).any():
+            raise ValueError("MonthlyCharges must be finite, non-negative numeric values.")
+        frame["MonthlyCharges"] = charges
+    else:
+        frame["MonthlyCharges"] = None
+
+    if "Tenure" in frame:
+        tenure = pd.to_numeric(frame["Tenure"], errors="coerce")
+        invalid = frame["Tenure"].notna() & tenure.isna()
+        valid_tenure = tenure.dropna()
+        if (
+            invalid.any()
+            or not np.isfinite(valid_tenure).all()
+            or (valid_tenure < 0).any()
+            or (valid_tenure > 100).any()
+            or not np.equal(valid_tenure, np.floor(valid_tenure)).all()
+        ):
+            raise ValueError("Tenure must be a whole number of months between 0 and 100.")
+        frame["Tenure"] = tenure
+    else:
+        frame["Tenure"] = None
+
+    if "Churn" in frame:
+        labels = frame["Churn"].fillna("").astype(str).str.strip().str.lower()
+        label_map = {"yes": 1, "true": 1, "1": 1, "no": 0, "false": 0, "0": 0, "": None}
+        invalid = ~labels.isin(label_map)
+        if invalid.any():
+            raise ValueError("Churn values must be Yes, No, 1, 0, or blank.")
+        frame["Churn"] = labels.map(label_map)
+    else:
+        frame["Churn"] = None
+    contract = frame["ContractType"] if "ContractType" in frame else pd.Series(
+        [None] * len(frame), index=frame.index, dtype=object
+    )
+    frame["ContractType"] = contract.astype(object).where(contract.notna(), None)
+    if frame["ContractType"].map(lambda value: len(str(value)) if value is not None else 0).gt(40).any():
+        raise ValueError("ContractType values must be 40 characters or fewer.")
+    return [{
+        "customer_id": row.CustomerID,
+        "snapshot_month": row.SnapshotMonth,
+        "monthly_charges": None if pd.isna(row.MonthlyCharges) else float(row.MonthlyCharges),
+        "churned": None if pd.isna(row.Churn) else int(row.Churn),
+        "contract_type": row.ContractType,
+        "tenure": None if pd.isna(row.Tenure) else int(row.Tenure),
+    } for row in frame.itertuples(index=False)]
+
+
+def model_monitoring_payload():
+    payload = {
+        "current_model_version": METRICS.get("model_version", "unknown"),
+        "versions": [],
+        "labeled_predictions": 0,
+        "performance": None,
+        "performance_by_version": [],
+        "evaluation_history": [],
+        "drift": [],
+    }
+    try:
+        payload["versions"] = db.model_version_history()
+        labeled = db.labeled_predictions()
+        payload["labeled_predictions"] = len(labeled)
+        if labeled:
+            from sklearn.metrics import average_precision_score, roc_auc_score
+            reports = {
+                row["model_version"]: row["metrics"]
+                for row in payload["versions"]
+            }
+            reports.setdefault(payload["current_model_version"], METRICS)
+            grouped = {}
+            for row in labeled:
+                grouped.setdefault(row["model_version"], []).append(row)
+            for version, rows in grouped.items():
+                labels = np.asarray([int(row["actual_churn"]) for row in rows])
+                probabilities = np.asarray([float(row["churn_probability"]) for row in rows])
+                version_report = reports.get(version, {})
+                version_threshold = version_report.get("results", {}).get(
+                    version_report.get("best_model", "XGBoost"), {}
+                ).get("Threshold", version_report.get("prediction_threshold", 0.5))
+                predicted = probabilities >= float(version_threshold)
+                true_positive = int(((predicted) & (labels == 1)).sum())
+                metrics = {
+                    "model_version": version,
+                    "labeled_customers": len(rows),
+                    "threshold": float(version_threshold),
+                    "accuracy": round(float((predicted.astype(int) == labels).mean()), 4),
+                    "precision": round(true_positive / max(int(predicted.sum()), 1), 4),
+                    "recall": round(true_positive / max(int((labels == 1).sum()), 1), 4),
+                }
+                if len(np.unique(labels)) == 2:
+                    metrics["roc_auc"] = round(float(roc_auc_score(labels, probabilities)), 4)
+                    metrics["pr_auc"] = round(float(average_precision_score(labels, probabilities)), 4)
+                payload["performance_by_version"].append(metrics)
+            payload["performance"] = next((
+                item for item in payload["performance_by_version"]
+                if item["model_version"] == payload["current_model_version"]
+            ), payload["performance_by_version"][0])
+        live = db.recent_predictions(5000)
+        reference = METRICS.get("score_distribution_reference", [])
+        if live and reference:
+            edges = np.linspace(0, 1, 11)
+            observed = np.histogram(
+                [float(row["churn_probability"]) for row in live], bins=edges
+            )[0]
+            expected = np.asarray(reference, dtype=float)
+            if expected.sum() and observed.sum():
+                expected = expected / expected.sum()
+                observed = observed / observed.sum()
+                expected = np.clip(expected, 1e-6, None)
+                observed = np.clip(observed, 1e-6, None)
+                score_psi = float(np.sum((observed - expected) * np.log(observed / expected)))
+                sample_size = len(live)
+                payload["drift"].append({
+                    "feature": "Prediction score",
+                    "psi": round(score_psi, 4) if sample_size >= 30 else None,
+                    "sample_size": sample_size,
+                    "status": "Insufficient sample" if sample_size < 30 else (
+                        "Potential drift" if score_psi >= 0.20 else "Within reference range"
+                    ),
+                })
+        customers = db.list_customers(limit=5000)
+        for field in ("tenure", "monthly_charges"):
+            reference_values = pd.to_numeric(
+                DF["Tenure" if field == "tenure" else "MonthlyCharges"], errors="coerce"
+            ).dropna().to_numpy()
+            observed_values = pd.to_numeric(
+                pd.Series([row.get(field) for row in customers]), errors="coerce"
+            ).dropna().to_numpy()
+            if len(reference_values) and len(observed_values):
+                edges = np.unique(np.quantile(reference_values, np.linspace(0, 1, 11)))
+                if len(edges) > 2:
+                    edges[0], edges[-1] = -np.inf, np.inf
+                    expected = np.histogram(reference_values, bins=edges)[0].astype(float)
+                    observed = np.histogram(observed_values, bins=edges)[0].astype(float)
+                    expected = np.clip(expected / expected.sum(), 1e-6, None)
+                    observed = np.clip(observed / observed.sum(), 1e-6, None)
+                    psi = float(np.sum((observed - expected) * np.log(observed / expected)))
+                    sample_size = len(observed_values)
+                    payload["drift"].append({
+                        "feature": "Tenure" if field == "tenure" else "Monthly charges",
+                        "psi": round(psi, 4) if sample_size >= 30 else None,
+                        "sample_size": sample_size,
+                        "status": "Insufficient sample" if sample_size < 30 else (
+                            "Potential drift" if psi >= 0.20 else "Within reference range"
+                        ),
+                    })
+        payload["evaluation_history"] = db.monitoring_evaluation_history()
+    except Exception as exc:
+        payload["error"] = str(exc)
+    return payload
 
 def register_routes(app: Flask):
     # ------------------------- UI -------------------------
@@ -368,10 +648,12 @@ def register_routes(app: Flask):
     @login_required
     def dashboard():
         stats = {"total": 0, "high_risk": 0, "medium_risk": 0, "low_risk": 0, "avg_probability": 0}
-        rows, error = [], None
+        rows, ranked_customers, revenue, error = [], [], {}, None
         try:
             stats = db.prediction_stats() or stats
             rows = db.recent_predictions(8)
+            revenue = db.revenue_at_risk() or {}
+            ranked_customers = db.saved_customer_risk(10)
         except Exception as exc:
             error = str(exc)
         return render_template(
@@ -384,8 +666,11 @@ def register_routes(app: Flask):
                     "medium": int(stats.get("medium_risk") or 0),
                     "low": int(stats.get("low_risk") or 0),
                     "avg": round(float(stats.get("avg_probability") or 0) * 100, 1),
+                    "monthly_at_risk": round(float(revenue.get("monthly_revenue_at_risk") or 0), 2),
+                    "scored_customers": int(revenue.get("scored_customers") or 0),
                 },
                 rows=rows,
+                ranked_customers=ranked_customers,
                 analytics=analytics_payload(),
                 error=error,
                 model=METRICS.get("best_model", "Unknown"),
@@ -522,20 +807,161 @@ def register_routes(app: Flask):
             key = str(action.get('status') or 'Planned')
             status_counts[key] = status_counts.get(key, 0) + 1
         retention_chart = [{"label": k, "value": v} for k, v in sorted(status_counts.items())]
-        return render_template("retention.html", **base_context(heading="Retention Actions", actions=actions, error=error, retention_chart=retention_chart))
+        try:
+            campaign_metrics = db.retention_performance()
+        except Exception as exc:
+            campaign_metrics = []
+            error = error or str(exc)
+        measured = sum(int(item.get("measured") or 0) for item in campaign_metrics)
+        retained = sum(int(item.get("retained") or 0) for item in campaign_metrics)
+        try:
+            charge_proxy = db.retention_estimated_charge_proxy()
+        except Exception as exc:
+            charge_proxy = 0
+            error = error or str(exc)
+        return render_template("retention.html", **base_context(
+            heading="Retention Actions", actions=actions, error=error,
+            retention_chart=retention_chart, campaign_metrics=campaign_metrics,
+            outcome_rate=round(retained / measured * 100, 1) if measured else None,
+            estimated_charge_proxy=round(charge_proxy, 2),
+        ))
 
     @app.post("/retention")
     @login_required
     def retention_action():
+        values, errors = validate_retention_action(
+            request.form.get("customer_id", ""),
+            request.form.get("action", ""),
+            request.form.get("notes", ""),
+        )
+        if errors:
+            abort(400, description=" ".join(errors))
+        error = None
         try:
             db.save_retention_action(
-                request.form.get("customer_id", "").strip(),
-                request.form.get("action", "").strip(),
-                request.form.get("notes", "").strip(),
+                values["customer_id"],
+                values["action"],
+                values["notes"],
+                values["status"],
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            error = str(exc)
+        if error:
+            return render_template("retention.html", **base_context(
+                heading="Retention Actions", actions=[], error=error,
+                retention_chart=[], campaign_metrics=[], outcome_rate=None,
+                estimated_charge_proxy=0,
+            )), 503
         return redirect(url_for("retention"))
+
+    @app.post("/retention/<int:action_id>/outcome")
+    @login_required
+    def retention_outcome(action_id):
+        outcome = request.form.get("outcome", "").strip()
+        if outcome not in {"Pending", "Retained", "Churned"}:
+            abort(400, description="Outcome must be Pending, Retained, or Churned.")
+        try:
+            updated = db.update_retention_outcome(action_id, outcome)
+        except Exception as exc:
+            return render_template("retention.html", **base_context(
+                heading="Retention Actions", actions=[], error=str(exc),
+                retention_chart=[], campaign_metrics=[], outcome_rate=None,
+                estimated_charge_proxy=0,
+            )), 503
+        if not updated:
+            abort(404, description="Retention action not found.")
+        return redirect(url_for("retention"))
+
+    @app.get("/trends")
+    @login_required
+    def trends():
+        try:
+            monthly = db.snapshot_monthly_trends()
+            previous = None
+            quarter_groups = {}
+            for row in monthly:
+                churn_rate = row.get("churn_rate")
+                revenue = row.get("monthly_revenue")
+                row["churn_rate_change"] = (
+                    round((float(churn_rate) - float(previous["churn_rate"])) * 100, 2)
+                    if previous and churn_rate is not None and previous.get("churn_rate") is not None
+                    else None
+                )
+                row["revenue_change"] = (
+                    round(float(revenue) - float(previous["monthly_revenue"]), 2)
+                    if previous and revenue is not None and previous.get("monthly_revenue") is not None
+                    else None
+                )
+                previous = row
+                quarter = f"{row['month'][:4]}-Q{(int(row['month'][5:7]) - 1) // 3 + 1}"
+                group = quarter_groups.setdefault(quarter, {
+                    "quarter": quarter, "customers": 0, "churned": 0,
+                    "known_outcomes": 0, "monthly_revenue": 0.0,
+                    "churned_revenue": 0.0,
+                })
+                group["customers"] += int(row.get("customers") or 0)
+                group["churned"] += int(row.get("churned") or 0)
+                group["known_outcomes"] += int(row.get("known_outcomes") or 0)
+                group["monthly_revenue"] += float(row.get("monthly_revenue") or 0)
+                group["churned_revenue"] += float(row.get("churned_revenue") or 0)
+            quarterly = []
+            previous_quarter_rate = None
+            for group in quarter_groups.values():
+                group["churn_rate"] = (
+                    group["churned"] / group["known_outcomes"]
+                    if group["known_outcomes"] else None
+                )
+                group["churn_rate_change"] = (
+                    round((group["churn_rate"] - previous_quarter_rate) * 100, 2)
+                    if group["churn_rate"] is not None and previous_quarter_rate is not None
+                    else None
+                )
+                group["monthly_revenue"] = round(group["monthly_revenue"], 2)
+                group["churned_revenue"] = round(group["churned_revenue"], 2)
+                if group["churn_rate"] is not None:
+                    previous_quarter_rate = group["churn_rate"]
+                quarterly.append(group)
+            error = None
+        except Exception as exc:
+            monthly, quarterly, error = [], [], str(exc)
+        return render_template(
+            "trends.html",
+            **base_context(heading="Historical Trends", monthly=monthly,
+                           quarterly=quarterly, error=error),
+        )
+
+    @app.post("/trends/import")
+    @login_required
+    def import_trends():
+        try:
+            rows = parse_snapshot_csv(request.files.get("snapshot_file"))
+            imported = db.import_customer_snapshots(rows)
+            return redirect(url_for("trends", imported=imported))
+        except ValueError as exc:
+            error = str(exc)
+            status_code = 422
+        except Exception as exc:
+            error = f"Snapshot import failed: {exc}"
+            status_code = 503
+        try:
+            monthly = db.snapshot_monthly_trends()
+            quarterly = []
+        except Exception:
+            monthly, quarterly = [], []
+        return render_template(
+            "trends.html",
+            **base_context(heading="Historical Trends", monthly=monthly,
+                           quarterly=quarterly, error=error),
+        ), status_code
+
+    @app.get("/monitoring")
+    @login_required
+    def monitoring():
+        payload = model_monitoring_payload()
+        return render_template(
+            "monitoring.html",
+            **base_context(heading="Model Monitoring", monitoring=payload),
+        )
 
     @app.get("/model")
     @login_required
@@ -665,7 +1091,10 @@ def register_routes(app: Flask):
     @api_login_required
     def api_customers():
         q = request.args.get("q", "").strip()
-        limit = min(max(int(request.args.get("limit", 50)), 1), 100)
+        try:
+            limit = parse_api_limit(request.args.get("limit"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         rows = db.list_customers(q, limit)
         return jsonify({"count": len(rows), "customers": rows})
 
@@ -703,7 +1132,10 @@ def register_routes(app: Flask):
     def api_predictions():
         q = request.args.get("q", "")
         risk = request.args.get("risk", "")
-        limit = min(max(int(request.args.get("limit", 50)), 1), 100)
+        try:
+            limit = parse_api_limit(request.args.get("limit"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         return jsonify({"predictions": db.search_predictions(q.strip(), risk.strip(), limit)})
 
     @app.get("/api/model")
@@ -714,20 +1146,29 @@ def register_routes(app: Flask):
     @app.get("/api/retention")
     @api_login_required
     def api_retention():
-        limit = min(max(int(request.args.get("limit", 50)), 1), 100)
+        try:
+            limit = parse_api_limit(request.args.get("limit"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         return jsonify({"actions": db.recent_actions(limit)})
 
     @app.post("/api/retention")
     @api_login_required
     def api_retention_create():
-        payload = request.get_json(silent=True) or {}
-        customer_id = str(payload.get("customer_id", "")).strip()
-        action = str(payload.get("action", "")).strip()
-        notes = str(payload.get("notes", "")).strip()
-        status = str(payload.get("status", "Planned")).strip() or "Planned"
-        if not customer_id or not action:
-            return jsonify({"error": "customer_id and action are required."}), 400
-        db.save_retention_action(customer_id, action, notes, status)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+        values, errors = validate_retention_action(
+            payload.get("customer_id"),
+            payload.get("action"),
+            payload.get("notes", ""),
+            payload.get("status", "Planned"),
+        )
+        if errors:
+            return jsonify({"error": "Validation failed.", "details": errors}), 422
+        db.save_retention_action(
+            values["customer_id"], values["action"], values["notes"], values["status"]
+        )
         return jsonify({"message": "Retention action saved"}), 201
 
     @app.get("/health")
@@ -744,4 +1185,5 @@ def register_routes(app: Flask):
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host=os.getenv("HOST", "localhost"), port=int(os.getenv("PORT", "8000")), debug=True)
+    debug = os.getenv("FLASK_DEBUG", "false").strip().lower() in {"1", "true", "yes"}
+    app.run(host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")), debug=debug)

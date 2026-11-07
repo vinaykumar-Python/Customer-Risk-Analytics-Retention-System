@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sign in · ChurnGuard AI</title>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=5.0">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=6.0">
 </head>
 <body class="login-page">
 <div class="login-shell">
@@ -16,7 +16,7 @@
       <p>Turn customer signals into explainable churn insights and focused retention decisions.</p>
     </div>
     <div class="login-mini-dashboard">
-      <div><span>MODEL</span><strong>XGBoost</strong></div><div><span>ROC-AUC</span><strong>0.847</strong></div><div><span>PR-AUC</span><strong>0.665</strong></div>
+      <div><span>MODEL</span><strong>XGBoost</strong></div><div><span>ROC-AUC</span><strong>0.846</strong></div><div><span>PR-AUC</span><strong>0.663</strong></div>
     </div>
   </section>
   <section class="login-panel">
@@ -32,7 +32,7 @@
         <button class="btn primary full login-btn">Sign in to workspace <span>→</span></button>
       </form>
       <div class="login-trust"><span>●</span> Protected workspace <i></i><span>MySQL</span><i></i><span>XGBoost</span></div>
-      <div class="demo-box"><strong>First setup</strong><p>Default local account: <code>admin</code> / <code>ChangeMe123!</code>. Change the credentials in <code>.env</code> before using the application.</p></div>
+      <div class="demo-box"><strong>First setup</strong><p>Set your initial administrator username and password in <code>.env</code>. Credentials are created when the MySQL schema is initialized.</p></div>
     </div>
   </section>
 </div>

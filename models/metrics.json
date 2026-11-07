@@ -1,17 +1,17 @@
 {
   "best_model": "XGBoost",
   "selection_metric": "5-fold stratified PR-AUC mean",
-  "prediction_threshold": 0.63,
+  "prediction_threshold": 0.62,
   "threshold_selection": "Validation-set F1 optimization with recall/precision tie-breakers",
   "cv_folds": 5,
   "cv_results": {
     "XGBoost": {
-      "PR-AUC_mean": 0.6674,
-      "PR-AUC_std": 0.0225,
-      "ROC-AUC_mean": 0.8482,
-      "F1_mean": 0.6316,
-      "Recall_mean": 0.796,
-      "Precision_mean": 0.5236
+      "PR-AUC_mean": 0.6694,
+      "PR-AUC_std": 0.0224,
+      "ROC-AUC_mean": 0.8485,
+      "F1_mean": 0.6294,
+      "Recall_mean": 0.798,
+      "Precision_mean": 0.5197
     }
   },
   "tuning_results": [
@@ -24,12 +24,12 @@
         "subsample": 0.85,
         "colsample_bytree": 0.85
       },
-      "PR-AUC_mean": 0.6663,
-      "PR-AUC_std": 0.0362,
-      "ROC-AUC_mean": 0.8442,
+      "PR-AUC_mean": 0.6661,
+      "PR-AUC_std": 0.0351,
+      "ROC-AUC_mean": 0.8441,
       "F1_mean": 0.6316,
-      "Recall_mean": 0.8052,
-      "Precision_mean": 0.5198
+      "Recall_mean": 0.8027,
+      "Precision_mean": 0.5207
     },
     {
       "params": {
@@ -40,12 +40,12 @@
         "subsample": 0.9,
         "colsample_bytree": 0.85
       },
-      "PR-AUC_mean": 0.6598,
-      "PR-AUC_std": 0.0331,
-      "ROC-AUC_mean": 0.8409,
-      "F1_mean": 0.6251,
-      "Recall_mean": 0.7826,
-      "Precision_mean": 0.5205
+      "PR-AUC_mean": 0.6591,
+      "PR-AUC_std": 0.0338,
+      "ROC-AUC_mean": 0.8396,
+      "F1_mean": 0.6259,
+      "Recall_mean": 0.7843,
+      "Precision_mean": 0.5208
     },
     {
       "params": {
@@ -56,12 +56,12 @@
         "subsample": 0.85,
         "colsample_bytree": 0.85
       },
-      "PR-AUC_mean": 0.6546,
-      "PR-AUC_std": 0.0304,
-      "ROC-AUC_mean": 0.8362,
-      "F1_mean": 0.6237,
-      "Recall_mean": 0.7542,
-      "Precision_mean": 0.5322
+      "PR-AUC_mean": 0.6535,
+      "PR-AUC_std": 0.0313,
+      "ROC-AUC_mean": 0.8367,
+      "F1_mean": 0.6261,
+      "Recall_mean": 0.7634,
+      "Precision_mean": 0.5308
     },
     {
       "params": {
@@ -72,12 +72,12 @@
         "subsample": 0.9,
         "colsample_bytree": 0.9
       },
-      "PR-AUC_mean": 0.6543,
-      "PR-AUC_std": 0.0316,
-      "ROC-AUC_mean": 0.8358,
-      "F1_mean": 0.6248,
+      "PR-AUC_mean": 0.6546,
+      "PR-AUC_std": 0.033,
+      "ROC-AUC_mean": 0.8354,
+      "F1_mean": 0.6269,
       "Recall_mean": 0.7684,
-      "Precision_mean": 0.5266
+      "Precision_mean": 0.5296
     },
     {
       "params": {
@@ -88,12 +88,12 @@
         "subsample": 0.85,
         "colsample_bytree": 0.8
       },
-      "PR-AUC_mean": 0.6533,
-      "PR-AUC_std": 0.0323,
-      "ROC-AUC_mean": 0.8358,
-      "F1_mean": 0.6229,
-      "Recall_mean": 0.7459,
-      "Precision_mean": 0.5353
+      "PR-AUC_mean": 0.654,
+      "PR-AUC_std": 0.0335,
+      "ROC-AUC_mean": 0.8353,
+      "F1_mean": 0.6169,
+      "Recall_mean": 0.7434,
+      "Precision_mean": 0.5276
     },
     {
       "params": {
@@ -104,12 +104,12 @@
         "subsample": 0.9,
         "colsample_bytree": 0.9
       },
-      "PR-AUC_mean": 0.6611,
-      "PR-AUC_std": 0.0346,
-      "ROC-AUC_mean": 0.8412,
-      "F1_mean": 0.6292,
-      "Recall_mean": 0.7902,
-      "Precision_mean": 0.5229
+      "PR-AUC_mean": 0.6612,
+      "PR-AUC_std": 0.0332,
+      "ROC-AUC_mean": 0.8407,
+      "F1_mean": 0.6272,
+      "Recall_mean": 0.7893,
+      "Precision_mean": 0.5204
     }
   ],
   "selected_params": {
@@ -123,24 +123,105 @@
   "results": {
     "XGBoost": {
       "Accuracy": 0.7885,
-      "Precision": 0.5888,
-      "Recall": 0.6738,
-      "F1": 0.6284,
-      "ROC-AUC": 0.8474,
-      "PR-AUC": 0.6649,
-      "Brier": 0.1619,
-      "TrueNegative": 859,
-      "FalsePositive": 176,
-      "FalseNegative": 122,
-      "TruePositive": 252,
-      "Threshold": 0.63
+      "Precision": 0.586,
+      "Recall": 0.6925,
+      "F1": 0.6348,
+      "ROC-AUC": 0.8462,
+      "PR-AUC": 0.6625,
+      "Brier": 0.1622,
+      "TrueNegative": 852,
+      "FalsePositive": 183,
+      "FalseNegative": 115,
+      "TruePositive": 259,
+      "Threshold": 0.62,
+      "RiskRanking": {
+        "top_fraction": 0.1,
+        "top_customers": 141,
+        "population_churn_rate": 0.2654,
+        "top_group_churn_rate": 0.766,
+        "lift": 2.8857
+      }
+    }
+  },
+  "benchmark_results": {
+    "XGBoost": {
+      "Accuracy": 0.7885,
+      "Precision": 0.586,
+      "Recall": 0.6925,
+      "F1": 0.6348,
+      "ROC-AUC": 0.8462,
+      "PR-AUC": 0.6625,
+      "Brier": 0.1622,
+      "TrueNegative": 852,
+      "FalsePositive": 183,
+      "FalseNegative": 115,
+      "TruePositive": 259,
+      "Threshold": 0.62,
+      "RiskRanking": {
+        "top_fraction": 0.1,
+        "top_customers": 141,
+        "population_churn_rate": 0.2654,
+        "top_group_churn_rate": 0.766,
+        "lift": 2.8857
+      }
+    },
+    "Logistic Regression": {
+      "Accuracy": 0.785,
+      "Precision": 0.5851,
+      "Recall": 0.6524,
+      "F1": 0.6169,
+      "ROC-AUC": 0.8457,
+      "PR-AUC": 0.6533,
+      "Brier": 0.1657,
+      "TrueNegative": 862,
+      "FalsePositive": 173,
+      "FalseNegative": 130,
+      "TruePositive": 244,
+      "Threshold": 0.65
+    },
+    "Majority Class": {
+      "Accuracy": 0.7346,
+      "Precision": 0.0,
+      "Recall": 0.0,
+      "F1": 0.0,
+      "ROC-AUC": 0.5,
+      "PR-AUC": 0.2654,
+      "Brier": 0.2654,
+      "TrueNegative": 1035,
+      "FalsePositive": 0,
+      "FalseNegative": 374,
+      "TruePositive": 0,
+      "Threshold": 0.5
     }
   },
   "training_rows": 5634,
   "test_rows": 1409,
   "dataset_rows": 7043,
   "positive_rate": 0.2654,
-  "generated_at_utc": "2026-10-05T16:47:04.344666+00:00",
+  "data_quality": {
+    "valid": true,
+    "rows": 7043,
+    "issues": [],
+    "warnings": [
+      "11 value(s) in TotalCharges are not numeric and will be imputed."
+    ],
+    "invalid_target_rows": 0,
+    "duplicate_customer_ids": 0,
+    "missing_customer_ids": 0
+  },
+  "score_distribution_reference": [
+    351,
+    162,
+    115,
+    111,
+    91,
+    101,
+    145,
+    152,
+    118,
+    63
+  ],
+  "generated_at_utc": "2026-11-07T05:40:20.502184+00:00",
   "feature_engineering": [
     "AvgMonthlySpend",
     "ChargesPerTenureMonth",
@@ -150,5 +231,5 @@
     "ActiveServiceCount",
     "IsMonthToMonth"
   ],
-  "model_version": "3.0-XGBoost-Analytics"
+  "model_version": "4.0-XGBoost-20261107T054020Z"
 }

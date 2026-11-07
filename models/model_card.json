@@ -1,10 +1,10 @@
 {
-  "project": "ChurnGuard AI",
+  "project": "Customer Risk Analytics & Retention Management System (ChurnGuard AI)",
   "dataset": "data/customer_churn.csv",
   "target": "Churn",
   "selected_model": "XGBoost",
   "selection_metric": "5-fold stratified PR-AUC mean",
-  "prediction_threshold": 0.63,
+  "prediction_threshold": 0.62,
   "threshold_selection": "Validation-set F1 optimization with recall/precision tie-breakers",
   "training_rows": 5634,
   "test_rows": 1409,
@@ -17,15 +17,36 @@
     "ActiveServiceCount",
     "IsMonthToMonth"
   ],
-  "model_version": "3.0-XGBoost",
-  "generated_at_utc": "2026-10-05T16:47:04.344666+00:00",
+  "model_version": "4.0-XGBoost-20261107T054020Z",
+  "data_quality": {
+    "valid": true,
+    "rows": 7043,
+    "issues": [],
+    "warnings": [
+      "11 value(s) in TotalCharges are not numeric and will be imputed."
+    ],
+    "invalid_target_rows": 0,
+    "duplicate_customer_ids": 0,
+    "missing_customer_ids": 0
+  },
+  "held_out_risk_ranking": {
+    "top_fraction": 0.1,
+    "top_customers": 141,
+    "population_churn_rate": 0.2654,
+    "top_group_churn_rate": 0.766,
+    "lift": 2.8857
+  },
+  "generated_at_utc": "2026-11-07T05:40:20.502184+00:00",
   "notes": [
     "XGBoost is the sole production model.",
+    "Logistic Regression and majority-class baselines use the same held-out test partition.",
+    "Baseline thresholds are selected on validation data and test metrics are calculated once.",
     "Six controlled XGBoost configurations are evaluated with stratified 5-fold cross-validation using PR-AUC.",
     "The final test partition is kept completely outside model and threshold selection.",
     "The prediction threshold is tuned on a validation split for F1, with recall and precision tie-breakers.",
     "The final production pipeline is refit on all labeled data after the benchmark is recorded.",
     "XGBoost uses scale_pos_weight derived from the training class distribution.",
+    "EstimatedCustomerValue is a model feature proxy derived from monthly charges and tenure, not accounting lifetime value.",
     "Metrics describe the supplied evaluation data and do not guarantee future customer outcomes."
   ]
 }

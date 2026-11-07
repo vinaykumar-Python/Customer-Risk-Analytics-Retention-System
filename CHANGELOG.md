@@ -1,3 +1,13 @@
+## v5.0.1 — Runtime and setup fixes
+
+- Aligned Windows launchers, Docker, tests, and setup instructions with `webapp.py`.
+- Added Gunicorn as the Docker production server and disabled Flask debug mode by default.
+- Removed insecure fallback database and session credentials; setup now requires explicit secrets.
+- Clarified first-run administrator setup and local test commands.
+- Made test imports use the actual `webapp` module and prevented test import from initializing a live database.
+- Added external-database deployment configuration and clarified estimated retention outcome labels.
+- Validated finite charges and whole-number tenure in imported dated snapshots.
+
 ## v4.3 — Prediction Intelligence UI Refresh
 
 - Redesigned prediction result as a visual risk-assessment experience.

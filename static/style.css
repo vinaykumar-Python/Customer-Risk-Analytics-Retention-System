@@ -167,3 +167,49 @@ footer{color:#8b8ea5}
 .login-panel{display:grid;place-items:center;padding:45px;background:#f7f7fb}.login-card{width:min(440px,100%);padding:0;background:transparent;border:0;box-shadow:none}.login-mobile-brand{display:none}.login-panel-kicker{color:#6b5be9}.login-card h2{font-size:42px;letter-spacing:-.045em;margin:12px 0 7px;color:#20213f}.login-subtitle{margin:0 0 32px;color:#777b92;font-size:15px}.login-card form{gap:18px;margin-top:0}.login-card label{font-size:12px;color:#4e526f;gap:8px}.login-card input{height:52px;padding:0 15px;border-radius:12px;background:#fff;box-shadow:0 5px 18px rgba(33,35,72,.035)}.login-card input::placeholder{color:#a8acbd}.login-btn{height:53px;margin-top:4px;font-size:14px}.login-btn span{font-size:20px;margin-left:8px}.login-trust{display:flex;justify-content:center;align-items:center;gap:9px;color:#777b92;font-size:10px;margin:23px 0}.login-trust span:first-child{color:#1ca88f}.login-trust i{width:3px;height:3px;background:#c5c7d3;border-radius:50%}.login-card .demo-box{background:#fff;border:1px solid #e4e6ef;padding:14px 16px;border-radius:13px;color:#7b7f96;box-shadow:0 8px 25px rgba(30,32,68,.04)}.login-card .demo-box strong{color:#3a3c59}.login-card .demo-box code{background:#f0effb;color:#5f50d3;padding:2px 5px;border-radius:5px}.login-orb{position:absolute;border-radius:50%;filter:blur(2px);opacity:.75}.orb-one{width:180px;height:180px;background:rgba(47,205,190,.12);right:14%;top:15%}.orb-two{width:280px;height:280px;background:rgba(107,91,234,.13);left:-120px;bottom:18%}
 @media(max-width:900px){.login-shell{grid-template-columns:1fr}.login-visual{min-height:390px;padding:30px 28px}.login-copy{margin:55px 0 35px}.login-copy h1{font-size:48px}.login-panel{padding:42px 25px}.login-mini-dashboard{max-width:100%}}
 @media(max-width:560px){.login-visual{min-height:335px}.login-copy{margin:35px 0 20px}.login-copy h1{font-size:40px}.login-copy p{font-size:14px}.login-mini-dashboard{padding:13px 3px}.login-mini-dashboard div{padding:0 10px}.login-mini-dashboard strong{font-size:15px}.login-panel{padding:34px 22px}.login-card h2{font-size:34px}}
+
+/* v6.0 — consistent spacing, accessible focus states, and compact mobile navigation */
+:focus-visible{outline:3px solid rgba(105,87,232,.55);outline-offset:3px}
+.main{min-height:100vh;background:#f6f7fb}
+.topbar{padding:0 clamp(20px,3vw,42px)}
+main>.alert,main>section,main>.grid,main>.cards{margin-left:clamp(18px,3vw,42px);margin-right:clamp(18px,3vw,42px)}
+.hero{border:1px solid rgba(255,255,255,.08)}
+.cards.dashboard-cards{grid-template-columns:repeat(3,minmax(0,1fr))}
+.card,.panel{transition:box-shadow .18s ease,border-color .18s ease}
+.card:hover,.panel:hover{border-color:#d9dced;box-shadow:0 12px 32px rgba(31,34,70,.075)}
+.table-wrap tbody tr:hover{background:#fafaff}
+.table-wrap a:hover,.panel-head a:hover{text-decoration:underline;color:#5546ce}
+.sidebar nav{overflow-y:auto;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.2) transparent}
+.sidebar nav a{min-height:42px}
+.side-bottom a:hover{background:rgba(255,255,255,.07);color:#fff}
+footer{margin:28px clamp(18px,3vw,42px) 0!important;padding:22px 0 28px!important;border-top:1px solid #e7e8f1}
+
+@media(max-width:1100px){
+  .cards.dashboard-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:780px){
+  .sidebar{gap:10px;padding:14px 18px!important}
+  .brand{padding:2px 6px 6px!important}
+  .sidebar nav{display:flex;gap:6px;overflow-x:auto;overflow-y:hidden;padding:0 0 5px}
+  .sidebar nav a{flex:0 0 auto;white-space:nowrap;min-height:40px}
+  .side-bottom{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:0;padding-top:10px}
+  .side-bottom .mini{padding:0}
+  .side-bottom a{padding:8px 10px!important}
+  .topbar{gap:14px}
+  .status-group{justify-content:flex-end;flex-wrap:wrap}
+  .cards.dashboard-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .main>.grid.two{grid-template-columns:1fr}
+}
+@media(max-width:520px){
+  .topbar{align-items:flex-start;flex-direction:column;padding-top:16px;padding-bottom:15px}
+  .status-group{justify-content:flex-start}
+  .cards.dashboard-cards,.cards{grid-template-columns:1fr}
+  .hero{align-items:flex-start;flex-direction:column}
+  .hero h2{font-size:26px}
+  .risk-strip{grid-template-columns:1fr}
+  .form-grid,.form-grid.compact{grid-template-columns:1fr}
+}
+
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{scroll-behavior:auto!important;transition:none!important}
+}
