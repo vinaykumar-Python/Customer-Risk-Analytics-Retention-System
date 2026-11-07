@@ -1,6 +1,6 @@
 # Customer Risk Analytics & Retention Management System
 
-**ChurnGuard AI** is the product name for this resume project.
+
 
 A customer-risk analytics and retention decision-support system built with Flask, XGBoost, scikit-learn, and MySQL.
 
