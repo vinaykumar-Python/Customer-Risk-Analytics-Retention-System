@@ -1,7 +1,5 @@
 # Customer Risk Analytics & Retention Management System
 
-
-
 A customer-risk analytics and retention decision-support system built with Flask, XGBoost, scikit-learn, and MySQL.
 
 ## Highlights
