@@ -33,6 +33,13 @@ def _database_auto_create_enabled():
     return value in {'1', 'true', 'yes'}
 
 
+def auto_init_database_enabled():
+    value = os.getenv('AUTO_INIT_DATABASE', 'true').strip().lower()
+    if value not in {'1', 'true', 'yes', '0', 'false', 'no'}:
+        raise ValueError('AUTO_INIT_DATABASE must be true or false.')
+    return value in {'1', 'true', 'yes'}
+
+
 @contextmanager
 def connection():
     if mysql is None:
@@ -170,15 +177,59 @@ def authenticate(username, password, verify):
     return row if row and verify(password, row['password_hash']) else None
 
 
+CUSTOMER_COLUMNS = (
+    'customer_id', 'gender', 'senior_citizen', 'partner', 'dependents',
+    'tenure', 'phone_service', 'multiple_lines', 'service_type',
+    'online_security', 'online_backup', 'device_protection', 'tech_support',
+    'streaming_tv', 'streaming_movies', 'contract_type', 'paperless_billing',
+    'payment_method', 'monthly_charges', 'total_charges',
+)
+BATCH_WRITE_SIZE = 500
+
+
+def _upsert_customers(cursor, customers):
+    placeholders = ','.join(['%s'] * len(CUSTOMER_COLUMNS))
+    updates = ','.join(f'{column}=VALUES({column})' for column in CUSTOMER_COLUMNS[1:])
+    sql = (
+        f'INSERT INTO customers({",".join(CUSTOMER_COLUMNS)}) '
+        f'VALUES({placeholders}) ON DUPLICATE KEY UPDATE {updates}'
+    )
+    values = [[customer.get(column) for column in CUSTOMER_COLUMNS] for customer in customers]
+    cursor.executemany(sql, values)
+
+
 def save_customer(data):
-    columns = ['customer_id','gender','senior_citizen','partner','dependents','tenure','phone_service','multiple_lines','service_type','online_security','online_backup','device_protection','tech_support','streaming_tv','streaming_movies','contract_type','paperless_billing','payment_method','monthly_charges','total_charges']
-    vals = [data.get(c) for c in columns]
-    placeholders = ','.join(['%s'] * len(columns))
-    updates = ','.join(f'{c}=VALUES({c})' for c in columns[1:])
     with connection() as conn:
         cur = conn.cursor()
-        cur.execute(f'INSERT INTO customers({",".join(columns)}) VALUES({placeholders}) ON DUPLICATE KEY UPDATE {updates}', vals)
-        conn.commit(); cur.close()
+        try:
+            _upsert_customers(cur, [data])
+            conn.commit()
+        finally:
+            cur.close()
+
+
+def save_batch_predictions(customers, predictions):
+    if len(customers) != len(predictions):
+        raise ValueError('Customer and prediction batches must have matching lengths.')
+    if not customers:
+        return
+
+    with connection() as conn:
+        cur = conn.cursor()
+        try:
+            for start in range(0, len(customers), BATCH_WRITE_SIZE):
+                customer_batch = customers[start:start + BATCH_WRITE_SIZE]
+                prediction_batch = predictions[start:start + BATCH_WRITE_SIZE]
+                _upsert_customers(cur, customer_batch)
+                cur.executemany(
+                    '''INSERT INTO predictions
+                    (customer_id,churn_probability,risk_level,recommendation,model_version)
+                    VALUES(%s,%s,%s,%s,%s)''',
+                    prediction_batch,
+                )
+            conn.commit()
+        finally:
+            cur.close()
 
 
 
@@ -368,30 +419,14 @@ def snapshot_monthly_trends():
 def saved_customer_risk(limit=100):
     with connection() as conn:
         cur = conn.cursor(dictionary=True)
-        cur.execute('''SELECT c.customer_id,c.monthly_charges,c.contract_type,c.tenure,
-            p.churn_probability,p.risk_level,
-            (c.monthly_charges*p.churn_probability) AS monthly_revenue_at_risk
+        cur.execute('''SELECT c.customer_id,p.churn_probability,p.risk_level
             FROM customers c JOIN predictions p ON p.id=(
                 SELECT MAX(p2.id) FROM predictions p2 WHERE p2.customer_id=c.customer_id
             )
-            ORDER BY monthly_revenue_at_risk DESC LIMIT %s''', (limit,))
+            ORDER BY p.churn_probability DESC,p.id DESC LIMIT %s''', (limit,))
         rows = cur.fetchall()
         cur.close()
         return rows
-
-
-def revenue_at_risk():
-    with connection() as conn:
-        cur = conn.cursor(dictionary=True)
-        cur.execute('''SELECT COUNT(*) AS scored_customers,
-            SUM(CASE WHEN p.risk_level='HIGH' THEN 1 ELSE 0 END) AS high_risk_customers,
-            SUM(COALESCE(c.monthly_charges,0)*p.churn_probability) AS monthly_revenue_at_risk
-            FROM customers c JOIN predictions p ON p.id=(
-                SELECT MAX(p2.id) FROM predictions p2 WHERE p2.customer_id=c.customer_id
-            )''')
-        row = cur.fetchone()
-        cur.close()
-        return row
 
 
 def register_model_version(model_version, metrics):
@@ -460,3 +495,8 @@ def monitoring_evaluation_history(limit=30):
         row['metrics'] = json.loads(row.pop('metrics_json'))
         row['drift'] = json.loads(row.pop('drift_json'))
     return rows
+
+
+if __name__ == '__main__':
+    ensure_database()
+    print('Database schema initialized.')

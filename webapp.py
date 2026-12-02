@@ -4,14 +4,19 @@ from pathlib import Path
 import math
 import os
 import io
+import hmac
+import secrets
 from functools import wraps
 
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for, abort, send_file
+from flask import Flask, abort, current_app, jsonify, redirect, render_template, request, session, send_file, url_for
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from app.ml import load_assets, predict_customer
+from app.ml import load_assets, predict_customer, predict_customers
 from app import db
 from app.security import verify_password
 
@@ -21,6 +26,11 @@ load_dotenv(BASE / ".env")
 DATA_PATH = BASE / "data" / "customer_churn.csv"
 HIGH_THRESHOLD = float(os.getenv("HIGH_RISK_THRESHOLD", "0.70"))
 MEDIUM_THRESHOLD = float(os.getenv("MEDIUM_RISK_THRESHOLD", "0.45"))
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=[],
+    storage_uri=os.getenv("RATELIMIT_STORAGE_URI", "memory://"),
+)
 
 try:
     DF, MODEL, METRICS = load_assets()
@@ -35,19 +45,68 @@ def create_app() -> Flask:
     secret_key = os.getenv("APP_SECRET_KEY", "").strip()
     if len(secret_key) < 32:
         raise RuntimeError("Set APP_SECRET_KEY to a random value of at least 32 characters in .env.")
+    app_environment = os.getenv("APP_ENV", "development").strip().lower()
+    rate_limit_storage = os.getenv("RATELIMIT_STORAGE_URI", "memory://").strip()
+    if app_environment == "production" and rate_limit_storage.startswith("memory://"):
+        raise RuntimeError("Configure a shared RATELIMIT_STORAGE_URI before running in production.")
+    auto_init_database = db.auto_init_database_enabled()
+    session_cookie_secure = os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() in {"1", "true", "yes"}
+    if app_environment == "production" and not session_cookie_secure:
+        raise RuntimeError("Set SESSION_COOKIE_SECURE=true before running in production.")
+    if app_environment == "production" and auto_init_database:
+        raise RuntimeError("Set AUTO_INIT_DATABASE=false for production app workers.")
+    trusted_proxy_count = int(os.getenv("PROXY_FIX_X_FOR", "0"))
+    if trusted_proxy_count < 0:
+        raise ValueError("PROXY_FIX_X_FOR cannot be negative.")
     app.config.update(
         SECRET_KEY=secret_key,
         MAX_CONTENT_LENGTH=16 * 1024 * 1024,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() in {"1", "true", "yes"},
+        SESSION_COOKIE_SECURE=session_cookie_secure,
         JSON_SORT_KEYS=False,
     )
+    if trusted_proxy_count:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=trusted_proxy_count,
+            x_proto=trusted_proxy_count,
+            x_host=trusted_proxy_count,
+        )
+    limiter.init_app(app)
+
+    @app.context_processor
+    def inject_csrf_token():
+        return {"csrf_token": csrf_token}
+
+    @app.before_request
+    def protect_state_changing_requests():
+        if request.method != "POST":
+            return None
+        if request.endpoint not in {"login", "api_login"} and not logged_in():
+            return None
+        expected = session.get("_csrf_token")
+        supplied = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
+        if not expected or not supplied or not hmac.compare_digest(str(expected), str(supplied)):
+            message = "Missing or invalid CSRF token."
+            if request.path.startswith("/api/"):
+                return jsonify({"error": message}), 400
+            return message, 400
+        return None
+
+    @app.errorhandler(429)
+    def rate_limit_exceeded(_error):
+        message = "Too many sign-in attempts. Try again later."
+        status = _error.code
+        if request.path.startswith("/api/"):
+            return jsonify({"error": message}), status
+        return render_template("login.html", **base_context(error=message)), status
 
     # Initialize the local MySQL schema if MySQL is available. A database failure
     # must not prevent the UI from opening; the status banner explains the issue.
     try:
-        db.ensure_database()
+        if auto_init_database:
+            db.ensure_database()
         if METRICS.get("model_version"):
             db.register_model_version(METRICS["model_version"], METRICS)
         app.config["DB_STARTUP_ERROR"] = None
@@ -64,6 +123,14 @@ def risk_level(probability: float) -> str:
     if probability >= MEDIUM_THRESHOLD:
         return "MEDIUM"
     return "LOW"
+
+
+def csrf_token() -> str:
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
 
 
 def recommendation(row: dict, probability: float) -> list[str]:
@@ -213,6 +280,7 @@ def base_context(**kwargs):
         "model_error": MODEL_ERROR,
         "model_version": METRICS.get("model_version", "3.0-XGBoost"),
         "metrics_prediction_threshold": METRICS.get("prediction_threshold", 0.50),
+        "currency_symbol": os.getenv("CURRENCY_SYMBOL", "$").strip(),
         **kwargs,
     }
 
@@ -276,152 +344,6 @@ def predict_and_store(customer_id: str, values: dict) -> dict:
         "risk_level": risk,
         "recommendations": actions,
         "explanation": explanation(values, probability),
-    }
-
-
-def analytics_payload():
-    """Build analytics from real dataset outcomes plus persisted prediction counts."""
-    empty = {
-        "dataset_total": 0, "churned": 0, "retained": 0, "churned_percent": 0,
-        "churn": [], "prediction_risk": [], "contract": [], "tenure": [],
-        "charges": [], "services": [], "segments": [], "monthly_revenue": 0,
-        "estimated_12m_value": 0, "high_value_customers": 0,
-        "high_value_monthly_charge_cutoff": 0, "high_value_rows": [],
-    }
-    if DF.empty:
-        return empty
-
-    frame = DF.copy()
-    outcome = frame["Churn"].astype(str).str.strip().str.lower().map(
-        {"yes": 1, "no": 0, "true": 1, "false": 0, "1": 1, "0": 0}
-    ) if "Churn" in frame else pd.Series(dtype="float64")
-
-    churned = int((outcome == 1).sum())
-    retained = int((outcome == 0).sum())
-    total = int(len(frame))
-    churn = [
-        {"label": "Churned", "value": churned},
-        {"label": "Retained", "value": retained},
-    ]
-
-    prediction_risk = []
-    try:
-        prediction_stats = db.prediction_stats() or {}
-        prediction_risk = [
-            {"label": "High", "value": int(prediction_stats.get("high_risk") or 0)},
-            {"label": "Medium", "value": int(prediction_stats.get("medium_risk") or 0)},
-            {"label": "Low", "value": int(prediction_stats.get("low_risk") or 0)},
-        ]
-    except Exception:
-        # Dashboard remains useful when MySQL is unavailable; no fake prediction data is shown.
-        prediction_risk = []
-
-    contract = []
-    if "ContractType" in frame and "Churn" in frame:
-        work = frame.assign(_y=outcome)
-        for name, group in work.groupby("ContractType", dropna=False):
-            contract.append({
-                "label": str(name),
-                "churned": int((group["_y"] == 1).sum()),
-                "retained": int((group["_y"] == 0).sum()),
-            })
-
-    tenure = []
-    if "Tenure" in frame and "Churn" in frame:
-        bins = [-1, 6, 12, 24, 36, 48, 60, 120]
-        labels = ["0–6", "7–12", "13–24", "25–36", "37–48", "49–60", "61+"]
-        work = frame.assign(
-            _y=outcome,
-            _tenure_bucket=pd.cut(pd.to_numeric(frame["Tenure"], errors="coerce"), bins=bins, labels=labels),
-        )
-        for label, group in work.groupby("_tenure_bucket", observed=False):
-            if len(group):
-                tenure.append({
-                    "label": str(label),
-                    "churn_rate": round(float(group["_y"].mean() * 100), 2),
-                    "customers": int(len(group)),
-                })
-
-    charges = []
-    if "MonthlyCharges" in frame and "Churn" in frame:
-        numeric = pd.to_numeric(frame["MonthlyCharges"], errors="coerce")
-        work = frame.assign(_y=outcome, _charge_bucket=pd.qcut(numeric, q=5, duplicates="drop"))
-        for index, (label, group) in enumerate(work.groupby("_charge_bucket", observed=False), start=1):
-            if len(group):
-                charges.append({
-                    "label": f"Group {index}",
-                    "churn_rate": round(float(group["_y"].mean() * 100), 2),
-                    "customers": int(len(group)),
-                    "range": str(label),
-                })
-
-    services = []
-    service_cols = [c for c in [
-        "PhoneService", "OnlineSecurity", "OnlineBackup",
-        "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies"
-    ] if c in frame]
-    if service_cols and "Churn" in frame:
-        active = frame[service_cols].astype(str).apply(lambda col: col.str.strip().str.lower().eq("yes")).sum(axis=1)
-        work = frame.assign(_y=outcome, _active=active)
-        for count, group in work.groupby("_active"):
-            if len(group):
-                services.append({
-                    "label": str(int(count)),
-                    "churn_rate": round(float(group["_y"].mean() * 100), 2),
-                    "customers": int(len(group)),
-                })
-
-    tenure_values = pd.to_numeric(frame.get("Tenure"), errors="coerce")
-    tenure_group = pd.cut(
-        tenure_values, bins=[-1, 12, 36, float("inf")],
-        labels=["New (0–12 months)", "Growing (13–36 months)", "Established (37+ months)"],
-    )
-    segments = []
-    for label, group in frame.assign(_y=outcome, _segment=tenure_group).groupby("_segment", observed=True):
-        charges_value = pd.to_numeric(group.get("MonthlyCharges"), errors="coerce")
-        total_value = pd.to_numeric(group.get("TotalCharges"), errors="coerce")
-        segments.append({
-            "label": str(label),
-            "customers": int(len(group)),
-            "churn_rate": round(float(group["_y"].mean() * 100), 2),
-            "monthly_revenue": round(float(charges_value.fillna(0).sum()), 2),
-            "estimated_12m_value": round(float((total_value.fillna(0) + charges_value.fillna(0) * 12).sum()), 2),
-        })
-
-    monthly_revenue = pd.to_numeric(frame.get("MonthlyCharges"), errors="coerce")
-    high_value_cutoff = float(monthly_revenue.quantile(0.75))
-    high_value_count = int((monthly_revenue >= high_value_cutoff).sum())
-    high_value_rows = []
-    if "CustomerID" in frame:
-        high_value_frame = frame.assign(_monthly_revenue=monthly_revenue).nlargest(
-            10, "_monthly_revenue"
-        )
-        high_value_rows = [{
-            "customer_id": str(row["CustomerID"]),
-            "monthly_charges": round(float(row["_monthly_revenue"]), 2),
-            "tenure": int(row["Tenure"]) if pd.notna(row.get("Tenure")) else None,
-            "contract": str(row.get("ContractType", "")),
-        } for _, row in high_value_frame.iterrows()]
-    return {
-        "dataset_total": total,
-        "churned": churned,
-        "retained": retained,
-        "churned_percent": round((churned / total) * 100, 2) if total else 0,
-        "churn": churn,
-        "prediction_risk": prediction_risk,
-        "contract": contract,
-        "tenure": tenure,
-        "charges": charges,
-        "services": services,
-        "segments": segments,
-        "monthly_revenue": round(float(monthly_revenue.fillna(0).sum()), 2),
-        "estimated_12m_value": round(float((
-            pd.to_numeric(frame.get("TotalCharges"), errors="coerce").fillna(0)
-            + monthly_revenue.fillna(0) * 12
-        ).sum()), 2),
-        "high_value_customers": high_value_count,
-        "high_value_monthly_charge_cutoff": round(high_value_cutoff, 2),
-        "high_value_rows": high_value_rows,
     }
 
 
@@ -623,23 +545,30 @@ def register_routes(app: Flask):
         return render_template("login.html", **base_context(error=None))
 
     @app.post("/login")
+    @limiter.limit("5 per minute; 20 per hour")
     def login():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         try:
             status = db.db_status()
             if not status.get("ok"):
-                db.ensure_database()
+                if db.auto_init_database_enabled():
+                    db.ensure_database()
+                else:
+                    raise RuntimeError("Database unavailable while automatic schema initialization is disabled.")
             user = db.authenticate(username, password, verify_password)
-        except Exception as exc:
-            return render_template("login.html", **base_context(error=f"Database connection failed: {exc}")), 500
+        except Exception:
+            current_app.logger.exception("Login authentication failed.")
+            return render_template(
+                "login.html", **base_context(error="Sign-in is temporarily unavailable.")
+            ), 503
         if not user:
             return render_template("login.html", **base_context(error="Invalid username or password.")), 401
         session.clear()
         session["user"] = {"id": user["id"], "username": user["username"], "role": user["role"]}
         return redirect(url_for("dashboard"))
 
-    @app.get("/logout")
+    @app.post("/logout")
     def logout():
         session.clear()
         return redirect(url_for("login_page"))
@@ -647,34 +576,44 @@ def register_routes(app: Flask):
     @app.get("/")
     @login_required
     def dashboard():
-        stats = {"total": 0, "high_risk": 0, "medium_risk": 0, "low_risk": 0, "avg_probability": 0}
-        rows, ranked_customers, revenue, error = [], [], {}, None
+        stats = {"total": 0, "high_risk": 0, "medium_risk": 0, "low_risk": 0}
+        rows, ranked_customers, error = [], [], None
+        risk_distribution = []
         try:
             stats = db.prediction_stats() or stats
             rows = db.recent_predictions(8)
-            revenue = db.revenue_at_risk() or {}
             ranked_customers = db.saved_customer_risk(10)
-        except Exception as exc:
-            error = str(exc)
+            if stats.get("total"):
+                risk_distribution = [
+                    {"label": "High", "value": int(stats.get("high_risk") or 0)},
+                    {"label": "Medium", "value": int(stats.get("medium_risk") or 0)},
+                    {"label": "Low", "value": int(stats.get("low_risk") or 0)},
+                ]
+        except Exception:
+            current_app.logger.exception("Dashboard data could not be loaded.")
+            error = "Saved prediction data is temporarily unavailable."
+        model_name = METRICS.get("best_model", "XGBoost")
+        model_result = METRICS.get("results", {}).get(model_name, {})
+        dataset_rows = METRICS.get("dataset_rows")
+        if dataset_rows is None and not DF.empty:
+            dataset_rows = len(DF)
+        positive_rate = METRICS.get("positive_rate")
+        roc_auc = model_result.get("ROC-AUC")
+        dashboard_metrics = {
+            "customers": f"{int(dataset_rows):,}" if dataset_rows is not None else "Unavailable",
+            "high_risk": "Unavailable" if error else int(stats.get("high_risk") or 0),
+            "observed_churn": f"{float(positive_rate) * 100:.2f}%" if positive_rate is not None else "Unavailable",
+            "roc_auc": f"{float(roc_auc) * 100:.2f}%" if roc_auc is not None else "Unavailable",
+        }
         return render_template(
             "dashboard.html",
             **base_context(
                 heading="Dashboard",
-                stats={
-                    "total": int(stats.get("total") or 0),
-                    "high": int(stats.get("high_risk") or 0),
-                    "medium": int(stats.get("medium_risk") or 0),
-                    "low": int(stats.get("low_risk") or 0),
-                    "avg": round(float(stats.get("avg_probability") or 0) * 100, 1),
-                    "monthly_at_risk": round(float(revenue.get("monthly_revenue_at_risk") or 0), 2),
-                    "scored_customers": int(revenue.get("scored_customers") or 0),
-                },
                 rows=rows,
                 ranked_customers=ranked_customers,
-                analytics=analytics_payload(),
+                analytics={"prediction_risk": risk_distribution},
+                dashboard_metrics=dashboard_metrics,
                 error=error,
-                model=METRICS.get("best_model", "Unknown"),
-                metrics_selection=METRICS.get("selection_metric", "Cross-validation"),
             ),
         )
 
@@ -747,7 +686,7 @@ def register_routes(app: Flask):
             batch = pd.read_csv(io.BytesIO(raw))
             if "CustomerID" not in batch.columns:
                 raise ValueError("CSV must contain a CustomerID column.")
-            output = []
+            accepted = []
             errors = []
             for idx, row in batch.iterrows():
                 customer_id = str(row.get("CustomerID", "")).strip()
@@ -756,13 +695,32 @@ def register_routes(app: Flask):
                 if not customer_id or validation_errors:
                     errors.append({"row": int(idx) + 2, "customer_id": customer_id or "(missing)", "error": "; ".join(validation_errors) or "CustomerID is required."})
                     continue
-                result = predict_and_store(customer_id, valid)
-                output.append({
-                    "CustomerID": customer_id,
-                    "ChurnProbability": result["churn_probability_percent"],
-                    "RiskLevel": result["risk_level"],
-                    "Recommendation": " ".join(result["recommendations"]),
-                })
+                accepted.append((customer_id, valid))
+
+            output = []
+            if accepted:
+                if MODEL is None:
+                    raise RuntimeError(f"Model unavailable: {MODEL_ERROR}")
+                probabilities = predict_customers(
+                    MODEL, [values for _, values in accepted]
+                )
+                customer_records = []
+                prediction_records = []
+                model_version = METRICS.get("model_version", "unknown")
+                for (customer_id, values), probability in zip(accepted, probabilities):
+                    risk = risk_level(probability)
+                    actions = recommendation(values, probability)
+                    customer_records.append(customer_db_payload(customer_id, values))
+                    prediction_records.append((
+                        customer_id, probability, risk, " ".join(actions), model_version,
+                    ))
+                    output.append({
+                        "CustomerID": customer_id,
+                        "ChurnProbability": round(probability * 100, 2),
+                        "RiskLevel": risk,
+                        "Recommendation": " ".join(actions),
+                    })
+                db.save_batch_predictions(customer_records, prediction_records)
             result = {"processed": len(output), "errors": errors, "rows": output}
             return render_template("batch_predict.html", **base_context(heading="Batch Prediction", error=None, result=result))
         except Exception as exc:
@@ -924,10 +882,14 @@ def register_routes(app: Flask):
             error = None
         except Exception as exc:
             monthly, quarterly, error = [], [], str(exc)
+        has_monthly_churn = any(row.get("churn_rate") is not None for row in monthly)
+        has_monthly_revenue = any(row.get("monthly_revenue") is not None for row in monthly)
         return render_template(
             "trends.html",
             **base_context(heading="Historical Trends", monthly=monthly,
-                           quarterly=quarterly, error=error),
+                           quarterly=quarterly, error=error,
+                           has_monthly_churn=has_monthly_churn,
+                           has_monthly_revenue=has_monthly_revenue),
         )
 
     @app.post("/trends/import")
@@ -948,10 +910,14 @@ def register_routes(app: Flask):
             quarterly = []
         except Exception:
             monthly, quarterly = [], []
+        has_monthly_churn = any(row.get("churn_rate") is not None for row in monthly)
+        has_monthly_revenue = any(row.get("monthly_revenue") is not None for row in monthly)
         return render_template(
             "trends.html",
             **base_context(heading="Historical Trends", monthly=monthly,
-                           quarterly=quarterly, error=error),
+                           quarterly=quarterly, error=error,
+                           has_monthly_churn=has_monthly_churn,
+                           has_monthly_revenue=has_monthly_revenue),
         ), status_code
 
     @app.get("/monitoring")
@@ -1054,10 +1020,18 @@ def register_routes(app: Flask):
             "model_loaded": model_ok,
             "model_version": METRICS.get("model_version"),
             "best_model": METRICS.get("best_model"),
-            "database": status,
+            "database": {
+                "ok": db_ok,
+                "message": "MySQL connected" if db_ok else "MySQL unavailable",
+            },
         })
 
+    @app.get("/api/csrf-token")
+    def api_csrf_token():
+        return jsonify({"csrf_token": csrf_token()})
+
     @app.post("/api/login")
+    @limiter.limit("5 per minute; 20 per hour")
     def api_login():
         payload = request.get_json(silent=True) or {}
         username = str(payload.get("username", "")).strip()
@@ -1066,15 +1040,23 @@ def register_routes(app: Flask):
             return jsonify({"error": "username and password are required"}), 400
         try:
             if not db.db_status().get("ok"):
-                db.ensure_database()
+                if db.auto_init_database_enabled():
+                    db.ensure_database()
+                else:
+                    raise RuntimeError("Database unavailable while automatic schema initialization is disabled.")
             user = db.authenticate(username, password, verify_password)
-        except Exception as exc:
-            return jsonify({"error": f"Database connection failed: {exc}"}), 503
+        except Exception:
+            current_app.logger.exception("API login authentication failed.")
+            return jsonify({"error": "Sign-in is temporarily unavailable."}), 503
         if not user:
             return jsonify({"error": "Invalid username or password"}), 401
         session.clear()
         session["user"] = {"id": user["id"], "username": user["username"], "role": user["role"]}
-        return jsonify({"message": "Authenticated", "user": session["user"]})
+        return jsonify({
+            "message": "Authenticated",
+            "user": session["user"],
+            "csrf_token": csrf_token(),
+        })
 
     @app.post("/api/logout")
     @api_login_required
@@ -1124,8 +1106,9 @@ def register_routes(app: Flask):
             return jsonify({"error": "Validation failed", "details": errors}), 422
         try:
             return jsonify(predict_and_store(customer_id, valid))
-        except Exception as exc:
-            return jsonify({"error": f"Prediction failed: {exc}"}), 500
+        except Exception:
+            current_app.logger.exception("API prediction failed.")
+            return jsonify({"error": "Prediction could not be completed."}), 500
 
     @app.get("/api/predictions")
     @api_login_required

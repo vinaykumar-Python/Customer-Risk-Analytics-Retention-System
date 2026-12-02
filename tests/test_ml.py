@@ -1,9 +1,11 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.ml import (
     benchmark_baselines,
     clean_data,
+    predict_customers,
     risk_ranking_metrics,
     validate_dataset,
 )
@@ -74,3 +76,24 @@ def test_risk_ranking_reports_top_decile_lift():
     assert metrics['top_customers'] == 1
     assert metrics['top_group_churn_rate'] == 1
     assert metrics['lift'] == 5
+
+
+def test_batch_prediction_scores_rows_together_and_validates_probabilities():
+    class FixedProbabilityModel:
+        def predict_proba(self, features):
+            return np.array([[0.2, 0.8], [0.7, 0.3]])
+
+    customers = [
+        {'Tenure': 2, 'MonthlyCharges': 40, 'TotalCharges': 80},
+        {'Tenure': 24, 'MonthlyCharges': 60, 'TotalCharges': 1440},
+    ]
+
+    assert predict_customers(FixedProbabilityModel(), customers) == [0.8, 0.3]
+    assert predict_customers(FixedProbabilityModel(), []) == []
+
+    class InvalidProbabilityModel:
+        def predict_proba(self, features):
+            return np.array([[0.0, np.nan]] * len(features))
+
+    with pytest.raises(ValueError, match='invalid probability'):
+        predict_customers(InvalidProbabilityModel(), customers)

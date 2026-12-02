@@ -13,7 +13,7 @@
   </div>
 </section>
 
-<section class="risk-meter panel">
+<section class="risk-meter panel risk-{{ result.risk_level|lower }}">
   <div class="meter-head"><div><h3>Churn probability</h3><p>Higher values indicate greater predicted likelihood of churn.</p></div><strong>{{ result.churn_probability_percent }}%</strong></div>
   <div class="meter-track"><span style="width:{{ result.churn_probability_percent }}%"></span><i style="left:{{ (metrics_prediction_threshold * 100) }}%"></i></div>
   <div class="meter-scale"><span>0% Low</span><span>{{ (metrics_prediction_threshold * 100)|round(0)|int }}% decision threshold</span><span>100% High</span></div>
@@ -28,7 +28,7 @@
   </section>
 
   <section class="panel action-panel"><div class="panel-head"><div><span class="section-kicker">NEXT BEST ACTION</span><h3>Retention recommendation</h3></div></div>
-    <div class="action-priority"><span class="priority-dot"></span><div><strong>{{ result.risk_level|title }} priority</strong><p>Use the recommendation as a starting point for customer review.</p></div></div>
+    <div class="action-priority"><span class="priority-dot {{ result.risk_level|lower }}"></span><div><strong>{{ result.risk_level|title }} priority</strong><p>Use the recommendation as a starting point for customer review.</p></div></div>
     <ul class="recommendations">{% for item in result.recommendations %}<li>{{ item }}</li>{% endfor %}</ul>
     <a class="btn primary wide" href="/retention">Open retention desk</a>
   </section>

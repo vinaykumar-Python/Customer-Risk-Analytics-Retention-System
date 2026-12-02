@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sign in · ChurnGuard AI</title>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=6.0">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=6.8">
 </head>
 <body class="login-page">
 <div class="login-shell">
@@ -16,7 +16,7 @@
       <p>Turn customer signals into explainable churn insights and focused retention decisions.</p>
     </div>
     <div class="login-mini-dashboard">
-      <div><span>MODEL</span><strong>XGBoost</strong></div><div><span>ROC-AUC</span><strong>0.846</strong></div><div><span>PR-AUC</span><strong>0.663</strong></div>
+      <div><span>RISK SCORING</span><strong>Customer level</strong></div><div><span>WORKFLOW</span><strong>Retention actions</strong></div><div><span>ANALYSIS</span><strong>Real history</strong></div>
     </div>
   </section>
   <section class="login-panel">
@@ -26,7 +26,7 @@
       <h2>Welcome back</h2>
       <p class="login-subtitle">Sign in to your customer risk workspace.</p>
       {% if error %}<div class="alert danger">{{ error }}</div>{% endif %}
-      <form method="post" action="/login">
+      <form method="post" action="/login"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label>Username<input name="username" required autocomplete="username" placeholder="Enter username"></label>
         <label>Password<input type="password" name="password" required autocomplete="current-password" placeholder="Enter password"></label>
         <button class="btn primary full login-btn">Sign in to workspace <span>→</span></button>

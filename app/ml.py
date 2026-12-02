@@ -423,10 +423,18 @@ def load_assets():
     return df, model, metrics
 
 
-def predict_customer(model, customer: dict):
-    frame = pd.DataFrame([customer])
-    x = prepare_features(frame)
-    probability = float(model.predict_proba(x)[:, 1][0])
-    if not math.isfinite(probability):
+def predict_customers(model, customers: list[dict]) -> list[float]:
+    if not customers:
+        return []
+    frame = pd.DataFrame(customers)
+    probabilities = np.asarray(
+        model.predict_proba(prepare_features(frame))[:, 1],
+        dtype=float,
+    )
+    if not np.isfinite(probabilities).all():
         raise ValueError('Model returned an invalid probability.')
-    return max(0.0, min(1.0, probability))
+    return np.clip(probabilities, 0.0, 1.0).tolist()
+
+
+def predict_customer(model, customer: dict) -> float:
+    return predict_customers(model, [customer])[0]

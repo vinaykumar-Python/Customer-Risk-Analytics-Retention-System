@@ -72,7 +72,7 @@ Copy `.env.example` to `.env` in the project root. Set a MySQL account, its pass
 python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Paste the generated key into `APP_SECRET_KEY` in `.env`. Start MySQL separately and configure its host and credentials in `.env`. The MySQL account needs permission to create the configured database when `MYSQL_CREATE_DATABASE=true`.
+Paste the generated key into `APP_SECRET_KEY` in `.env`. Start MySQL separately and configure its host and credentials in `.env`. The MySQL account needs permission to create the configured database when `MYSQL_CREATE_DATABASE=true`. Set `CURRENCY_SYMBOL` to match the units in your customer data; it changes display only and does not convert values. The bundled Telco dataset uses US-dollar amounts, so `$` is the default.
 
 The trained model artifacts are already in `models/`; retrain only when you intend to regenerate them. With MySQL running and `.env` configured, start the app:
 
@@ -82,9 +82,23 @@ python webapp.py
 
 Open `http://127.0.0.1:8000`. The app can start if MySQL is unavailable, but database-backed features will not work until the database connection is configured.
 
+For a Linux pilot deployment, use a production WSGI server rather than Flask's development server:
+
+```bash
+gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 4 --timeout 120 webapp:app
+```
+
+For production, set `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, `AUTO_INIT_DATABASE=false`, and `RATELIMIT_STORAGE_URI` to a shared Redis service. The `memory://` rate-limit store is for local development only and is not shared across Gunicorn workers. Put the service behind HTTPS and use deployment-managed secrets. If a trusted reverse proxy sits in front, set `PROXY_FIX_X_FOR` to its exact trusted proxy count; do not trust forwarded headers from arbitrary clients. Confirm worker and thread counts against the target host's CPU and memory limits.
+
 ## Database-backed deployment
 
-For production, provision a MySQL database and an application account with permissions to create and alter tables (the app initializes and migrates its schema). Set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `APP_SECRET_KEY` in the deployment secret manager; set `MYSQL_CREATE_DATABASE=false` when the database is provisioned. Do not commit `.env` or paste real secrets into source files. For HTTPS deployments, set `SESSION_COOKIE_SECURE=true` and terminate TLS at a trusted reverse proxy/load balancer. The health endpoint is `GET /api/health`; a degraded response means the model loaded but MySQL is not reachable.
+For local development, `AUTO_INIT_DATABASE=true` lets the application initialize its schema. For production, provision the database, then run `python -m app.db` once with a migration account that can create and alter the required tables. Run the application with `AUTO_INIT_DATABASE=false` and a separate runtime account limited to the data operations it needs; app workers will not run schema DDL. Keep `MYSQL_CREATE_DATABASE=false` when the database is provisioned.
+
+Set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `APP_SECRET_KEY` using deployment-managed secrets. Do not commit `.env` or paste real secrets into source files. The health endpoint is `GET /api/health`; it reports a generic database state without returning connection details.
+
+### Authentication and API requests
+
+HTML forms use CSRF tokens automatically. API clients must first request `GET /api/csrf-token`, retain the session cookie, and send the returned value in the `X-CSRF-Token` header on `POST` requests. `POST /api/login` returns a replacement token after authenticating; use that token for subsequent authenticated mutations. Login endpoints are limited to five attempts per minute per client address. Production must use a shared rate-limit backend such as Redis; configure the trusted proxy count correctly when requests pass through a reverse proxy.
 
 ## Tests
 
@@ -96,23 +110,20 @@ python -m pytest -q
 
 ## Analytics & visualizations
 
-The dashboard combines the supplied one-time customer dataset with the separately persisted MySQL operational data:
+The dashboard is an operational view of saved MySQL predictions:
 
-- Churned vs retained customer distribution
-- Tenure-based customer segments, monthly revenue, and a clearly labeled 12-month value proxy
-- High-value customer identification using the supplied dataset's monthly-charge 75th percentile
-- Saved-customer revenue at risk (monthly charges × latest churn probability) and ranked customer list
-- Saved prediction risk distribution
-- Contract type vs churn outcome
-- Tenure band vs observed churn rate
-- Monthly-charge groups vs observed churn rate
-- Active service count vs observed churn rate
-- Model metric visualization (Accuracy, Precision, Recall, F1, ROC-AUC, PR-AUC)
-- Visual confusion matrix using the stored test-set counts
-- Customer 360 financial and service charts
-- Customer prediction-probability history from MySQL
+- One risk distribution for stored prediction records
+- A customer follow-up queue ranked by latest churn probability
+- Recent saved predictions
 
-Charts use lightweight in-app SVG JavaScript and do not depend on an external chart CDN. Metrics describe this dataset and evaluation setup; they do not guarantee future customer outcomes.
+Bundled sample-data analysis is kept out of the client dashboard. The dashboard does not show revenue-at-risk estimates because currency and financial assumptions must be confirmed for each client.
+
+Other analytical views remain in their dedicated sections:
+
+- Model Lab comparison, top-decile lift, and held-out confusion matrix
+- Customer profile, prediction history, retention outcomes, and dated historical trends
+
+Charts use lightweight in-app SVG JavaScript and do not depend on an external chart CDN. Model Lab metrics describe the current dataset and evaluation setup; they do not guarantee future customer outcomes.
 
 ## Real historical snapshots
 
@@ -152,4 +163,4 @@ For a local demo:
 5. Show **Historical Trends** empty until real dated observations are imported; do not present example CSV rows as actual results.
 6. Show **Monitoring** and explain that labeled performance and drift checks require accumulated production predictions and real outcome labels.
 
-Current validation covers the automated pytest suite and the local database used during development. A production deployment, external database reachability, and real customer-history import must be verified in the target environment with authorized credentials and source data.
+Current automated tests do not replace a pilot rehearsal with the client's MySQL service, authorized data, identity/access expectations, and backup/recovery process. The bundled model metrics are sample-data results only; validate or retrain the model on representative, authorized client data before using its scores for operational decisions.
